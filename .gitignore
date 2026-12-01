@@ -7,4 +7,4 @@ dist
 .idea
 .env
 uv.lock
-
+examples/.service
