@@ -1,20 +1,32 @@
 """
-Report template variables that the render context does not provide.
+Check rendered py4web templates for variables missing from the render context.
 
-py4web renders a template with one dict, built in `Template.on_success`:
-`request`, the yatl helpers and `URL`, then `context["template_inject"]` (filled by fixtures such as `Inject`),
-then the controller output (after fixtures whose `on_success` ran earlier have changed it), and `__vars__`.
-Renoir then adds its writer and any extension injectors, and Python adds the builtins.
+When py4web renders a template, `Template.on_success` builds a single render
+context dict from `request`, the yatl helpers and `URL`, `context["template_inject"]`
+(filled by fixtures), the controller's return dict (which fixtures such as `Inject` add to, after any
+earlier fixtures' `on_success` hooks have run), and `__vars__`. Renoir then adds
+its output writer and extension injectors, and Python provides the builtins.
 
-This module hooks into `py4web.core.render`, so it sees that final dict whichever fixtures or Template subclasses
-produced it. It compiles the template with Renoir (pulling in `extend`, `include` and `block`), finds every name the
-compiled code reads but never binds, and reports the ones the dict lacks. Every branch is checked, so one render
-reveals a missing name even in an `if` block that did not run.
+This module wraps `py4web.core.render` so it inspects that final render context,
+regardless of which fixtures or `Template` subclasses built it. Each template is
+compiled with Renoir (including `extend`, `include`, and `block`), then parsed
+with `ast` to find every variable read across all branches. Any required variable
+missing from the render context is reported, even inside a branch that did not
+execute.
 
-Names a template treats as optional are not reported:
-- string lookups such as `locals().get("x")`, `globals().get("x")`, `__vars__.get("x")` or `"x" in locals()`;
-- names read under such a guard, e.g. `[[if "x" in locals():]][[=x]][[pass]]` or `x if locals().get("x") else y`;
-- names read inside a `try` block that catches `NameError`.
+Template code is followed in execution order: a name the template assigns itself only counts once every path to the
+read has assigned it, so `[[count += 1]]` or a read before `[[label = ...]]` still needs the render context.
+
+Optional reads are ignored:
+- string lookups such as `locals().get("x")`, `globals().get("x")`,
+  `__vars__.get("x")`, and `"x" in locals()`
+- reads guarded by one of those checks, e.g. `[[if "x" in locals():]][[=x]][[pass]]`
+  or `x if locals().get("x") else y`
+- reads inside a `try` block that catches `NameError`
+- reads of a name the template assigns on some paths only, e.g. in one `if` branch
+
+A template whose `include` or `extend` filename is computed at render time is not analysed: evaluating it a second
+time could pick another file than the render did, or repeat side effects.
 """
 
 import ast
@@ -22,6 +34,7 @@ import builtins
 import dataclasses
 import logging
 import os
+import sys
 import threading
 import typing
 
@@ -42,49 +55,49 @@ BUILTIN_NAMES = frozenset(dir(builtins))
 NAMESPACE_FUNCTIONS = frozenset({"locals", "globals", "vars"})
 NAMESPACE_NAMES = frozenset({"__vars__"})
 NAME_ERRORS = frozenset({"NameError", "Exception", "BaseException"})
-SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-COMPREHENSION_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
 @dataclasses.dataclass(frozen=True)
 class Location:
-    """A place in a template source file."""
+    """A file and line number in a template source file."""
 
     file: str
     line: int
+    # the absolute path of `file`, which is shown relative to the template folder
+    path: str = dataclasses.field(default="", compare=False)
 
     def __str__(self) -> str:
-        """Show the location as `file:line`, like a traceback."""
+        """Format as `file:line`."""
         return f"{self.file}:{self.line}"
 
 
 @dataclasses.dataclass
 class TemplateAnalysis:
-    """The names a compiled template reads from its render context."""
+    """Variables a compiled template reads from its render context."""
 
     template: str
-    # names read without a guard: rendering fails when one is missing
+    # Variables read without a guard; rendering fails with NameError if any are missing.
     required: dict[str, list[Location]]
-    # names looked up by string or read under a presence guard
+    # Variables read via a string lookup or under a presence guard.
     optional: dict[str, list[Location]]
-    # every source file that went into the compiled template
+    # All source files included in the compiled template (the template, layouts, partials).
     files: frozenset[str]
-    # a `from x import *` in the template can bind any name, so missing names cannot be told apart
+    # Keys read as `__vars__["x"]`, which only holds the controller output; a missing key raises KeyError.
+    output_keys: dict[str, list[Location]] = dataclasses.field(default_factory=dict)
+    # True if the template contains `from x import *`, which can bind arbitrary names.
     has_star_import: bool = False
-    # `include`/`extend` with a filename taken from the context, so the result depends on that context
-    dynamic: bool = False
 
 
 @dataclasses.dataclass
 class TemplateVariableReport:
-    """Template variables a render context does not provide."""
+    """Missing template variables found during a render."""
 
     template: str
     missing: dict[str, list[Location]]
     request_path: str | None = None
 
     def __str__(self) -> str:
-        """Describe the missing variables, one line each with the places they are read."""
+        """Format the missing variables with up to three locations each."""
         where = f" (request {self.request_path})" if self.request_path else ""
         lines = [f"Template {self.template}{where} reads variables that its render context does not provide:"]
         for name, locations in sorted(self.missing.items()):
@@ -98,10 +111,10 @@ class TemplateVariableReport:
 
 
 class MissingTemplateVariablesError(NameError):
-    """Raised in `raise` mode when a template reads variables its render context lacks."""
+    """Raised in `raise` mode when a template reads variables missing from the render context."""
 
     def __init__(self, report: TemplateVariableReport):
-        """Keep the report, so a test can inspect which names are missing."""
+        """Store `report` on the exception so callers and tests can inspect the missing variables."""
         super().__init__(str(report))
         self.report = report
 
@@ -116,7 +129,7 @@ TemplateCheckMode = typing.Literal["log", "raise"] | TemplateCheckHandler
 
 
 def _is_namespace(node: ast.expr) -> bool:
-    """Whether `node` is `locals()`, `globals()`, `vars()` or `__vars__` (optionally followed by `.keys()`)."""
+    """Return True if `node` is `locals()`, `globals()`, `vars()`, or `__vars__` (optionally with `.keys()`)."""
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -141,7 +154,7 @@ def _string(node: ast.expr) -> str | None:
 
 
 def _namespace_get(node: ast.expr) -> str | None:
-    """The name in `<namespace>.get("name")`, or None for any other expression."""
+    """Return the string key from `<namespace>.get("name")`, or None."""
     if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -155,7 +168,7 @@ def _namespace_get(node: ast.expr) -> str | None:
 
 
 def _falsy_default(call: ast.Call) -> bool:
-    """Whether `.get(name, default)` returns something falsy when the name is absent."""
+    """Return True if `.get(name, default)` has no default or a falsy literal default."""
     if len(call.args) < 2:
         return True
 
@@ -163,19 +176,28 @@ def _falsy_default(call: ast.Call) -> bool:
     return isinstance(default, ast.Constant) and not default.value
 
 
+def _none_default(call: ast.Call) -> bool:
+    """Return True if `.get(name, default)` returns None for a missing name."""
+    if len(call.args) < 2:
+        return True
+
+    default = call.args[1]
+    return isinstance(default, ast.Constant) and default.value is None
+
+
 Guards = tuple[frozenset[str], frozenset[str]]
 NO_GUARDS: Guards = (frozenset(), frozenset())
 
 
 def _guards(test: ast.expr) -> Guards:
-    """Names a condition proves present when it is true, and when it is false."""
+    """Return `(when_true, when_false)` sets of variable names proven to exist by `test`."""
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
         when_true, when_false = _guards(test.operand)
         return when_false, when_true
     elif isinstance(test, ast.NamedExpr):
         return _guards(test.value)
     elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-        # all parts are true together, so each part's proof holds
+        # Every operand must be truthy, so all their when_true guards hold.
         return frozenset().union(*(_guards(value)[0] for value in test.values)), frozenset()
     elif isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
         return frozenset(), frozenset().union(*(_guards(value)[1] for value in test.values))
@@ -191,7 +213,7 @@ def _guards(test: ast.expr) -> Guards:
 
 
 def _compare_guards(left: ast.expr, op: ast.cmpop, right: ast.expr) -> Guards:
-    """Guards from `"x" in locals()` and from `locals().get("x") is not None`."""
+    """Extract guards from `"x" in locals()` or `locals().get("x") is not None` comparisons."""
     if isinstance(op, (ast.In, ast.NotIn)) and (name := _string(left)) is not None and _is_namespace(right):
         if isinstance(op, ast.In):
             return frozenset({name}), frozenset()
@@ -201,6 +223,9 @@ def _compare_guards(left: ast.expr, op: ast.cmpop, right: ast.expr) -> Guards:
     name = _namespace_get(left) if isinstance(left, ast.Call) else None
     is_none = isinstance(right, ast.Constant) and right.value is None
     if name is None or not is_none:
+        return NO_GUARDS
+    elif not (isinstance(left, ast.Call) and _none_default(left)):
+        # `locals().get("x", "fallback") is not None` is also true when x is missing, so it proves nothing
         return NO_GUARDS
     elif isinstance(op, (ast.IsNot, ast.NotEq)):
         return frozenset({name}), frozenset()
@@ -219,7 +244,7 @@ def _catches_name_error(handler: ast.ExceptHandler) -> bool:
 
 
 def _target_names(node: ast.AST) -> set[str]:
-    """Names bound by an assignment target (`a`, `a, *b`, `[a, b]`); attributes and subscripts bind nothing."""
+    """Return variable names bound by an assignment target (ignoring attributes and subscripts)."""
     return {item.id for item in ast.walk(node) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)}
 
 
@@ -235,7 +260,7 @@ def _arguments(args: ast.arguments) -> set[str]:
 
 
 class _Bindings(ast.NodeVisitor):
-    """Collect the names one scope binds, without descending into nested function or class scopes."""
+    """Collect names bound in a single scope, without descending into nested functions or classes."""
 
     def __init__(self) -> None:
         self.bound: set[str] = set()
@@ -327,7 +352,7 @@ class _Bindings(ast.NodeVisitor):
 
 
 def _globally_assigned(tree: ast.Module) -> set[str]:
-    """Names that nested functions declare `global` and assign, which binds them in the template's namespace."""
+    """Return names declared `global` and assigned inside nested functions."""
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -342,51 +367,149 @@ class _Use:
     name: str
     lineno: int
     guarded: bool
+    # "__vars__" for `__vars__["x"]`, which only holds the controller output; None for the whole render context
+    namespace: str | None = None
+
+
+@dataclasses.dataclass
+class _Scope:
+    bound: set[str]
+    # "function" (also lambdas; their bodies run later), "class" or "comprehension"
+    kind: str
+
+
+def _has_future_annotations(tree: ast.Module) -> bool:
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+
+
+def _annotations(args: ast.arguments, returns: ast.expr | None) -> list[ast.expr]:
+    every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+    found = [arg.annotation for arg in every if arg is not None and arg.annotation is not None]
+    if returns is not None:
+        found.append(returns)
+
+    return found
 
 
 class _Reads(ast.NodeVisitor):
-    """Collect reads of names that no enclosing scope binds, and whether a guard covers them."""
+    """
+    Collect reads of names the template does not bind itself, and whether a guard covers each read.
 
-    def __init__(self, module_bound: set[str]) -> None:
+    Module-level code is followed in execution order: a read counts as bound only when every path to it assigns
+    the name first. A name assigned on just some paths (one `if` branch) is an optional read. Function bodies run
+    later, so there every module-level binding counts.
+    """
+
+    def __init__(self, module_bound: set[str], always_bound: set[str], eager_annotations: bool) -> None:
+        # every name bound anywhere at module level, for function bodies
         self.module_bound = module_bound
-        self.local_scopes: list[set[str]] = []
+        # names that functions assign with `global`; they may be bound whenever such a function has run
+        self.always_bound = always_bound
+        self.eager_annotations = eager_annotations
+        # module-level flow: names bound on every path so far, and on at least one path so far
+        self.bound_now: set[str] = set()
+        self.maybe_bound: set[str] = set()
+        self.scopes: list[_Scope] = []
         self.guarded: frozenset[str] = frozenset()
         self.all_guarded = False
         self.uses: list[_Use] = []
-        # names looked up by string: `locals().get("x")`, `"x" in locals()`, `__vars__["x"]`
+        # String-based lookups such as `locals().get("x")`, `"x" in locals()`, and `__vars__["x"]`.
         self.lookups: list[_Use] = []
 
     # -- helpers ----------------------------------------------------------
 
+    def _visit_all(self, nodes: typing.Iterable[ast.AST | None]) -> None:
+        for node in nodes:
+            if node is not None:
+                self.visit(node)
+
     def _with_guards(self, extra: frozenset[str], nodes: typing.Iterable[ast.AST]) -> None:
         previous = self.guarded
         self.guarded = previous | extra
-        for node in nodes:
-            self.visit(node)
-
+        self._visit_all(nodes)
         self.guarded = previous
 
-    def _in_scope(self, bound: set[str], nodes: typing.Iterable[ast.AST]) -> None:
-        self.local_scopes.append(bound)
-        for node in nodes:
-            self.visit(node)
+    def _in_scope(self, scope: _Scope, nodes: typing.Iterable[ast.AST]) -> None:
+        self.scopes.append(scope)
+        self._visit_all(nodes)
+        self.scopes.pop()
 
-        self.local_scopes.pop()
+    def _bind(self, names: typing.Iterable[str]) -> None:
+        """Mark names as assigned; only module-level code changes the flow state."""
+        if self.scopes:
+            return
 
-    def _is_local(self, name: str) -> bool:
-        return any(name in scope for scope in self.local_scopes)
+        names = set(names)
+        self.bound_now |= names
+        self.maybe_bound |= names
+
+    def _branches(self, before: set[str], branches: typing.Iterable[typing.Callable[[], None]]) -> None:
+        """Run each branch from the same starting state; afterwards only names bound in all of them are bound."""
+        ends = []
+        for branch in branches:
+            self.bound_now = set(before)
+            branch()
+            ends.append(self.bound_now)
+
+        self.bound_now = set.intersection(*ends) if ends else before
+
+    def _resolve(self, name: str) -> str:
+        """Return "bound", "maybe" (bound on some paths only) or "free" for a read of `name` here."""
+        for depth, scope in enumerate(reversed(self.scopes)):
+            # class-level names are only visible directly in the class body, not in its methods or comprehensions
+            if scope.kind == "class" and depth > 0:
+                continue
+
+            if name in scope.bound:
+                return "bound"
+
+        if name in self.always_bound:
+            return "bound"
+        elif any(scope.kind == "function" for scope in self.scopes):
+            if name in self.module_bound:
+                return "bound"
+            else:
+                return "free"
+        elif name in self.bound_now:
+            return "bound"
+        elif name in self.maybe_bound:
+            return "maybe"
+        else:
+            return "free"
+
+    def _read(self, name: str, lineno: int) -> None:
+        if name in BUILTIN_NAMES:
+            return
+
+        resolved = self._resolve(name)
+        if resolved == "bound":
+            return
+
+        guarded = resolved == "maybe" or self.all_guarded or name in self.guarded
+        self.uses.append(_Use(name, lineno, guarded))
+
+    def _namespace_read(self, node: ast.Subscript) -> None:
+        """Record `__vars__["x"]` or `globals()["x"]`, which fail with KeyError when the key is missing."""
+        if _is_namespace(node.value) and (name := _string(node.slice)) is not None:
+            namespace = "__vars__" if isinstance(node.value, ast.Name) else None
+            guarded = self.all_guarded or name in self.guarded
+            self.lookups.append(_Use(name, node.lineno, guarded, namespace))
+
+    def _visit_target(self, target: ast.expr) -> None:
+        """Visit an assignment target: attribute and subscript targets read their object, names get bound."""
+        self.visit(target)
+        self._bind(_target_names(target))
 
     # -- names ------------------------------------------------------------
 
     def visit_Name(self, node: ast.Name) -> None:
-        if not isinstance(node.ctx, ast.Load):
-            return
-
-        name = node.id
-        if name in self.module_bound or name in BUILTIN_NAMES or self._is_local(name):
-            return
-
-        self.uses.append(_Use(name, node.lineno, self.all_guarded or name in self.guarded))
+        if isinstance(node.ctx, ast.Load):
+            self._read(node.id, node.lineno)
 
     def visit_Call(self, node: ast.Call) -> None:
         if (name := _namespace_get(node)) is not None:
@@ -395,9 +518,9 @@ class _Reads(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        # `__vars__["x"]` and `globals()["x"]` fail when the name is absent, so they count as required reads
-        if _is_namespace(node.value) and (name := _string(node.slice)) is not None:
-            self.lookups.append(_Use(name, node.lineno, self.all_guarded or name in self.guarded))
+        # A plain store (`__vars__["x"] = 1`) does not need the key; a load or `del` does.
+        if not isinstance(node.ctx, ast.Store):
+            self._namespace_read(node)
 
         self.generic_visit(node)
 
@@ -412,13 +535,83 @@ class _Reads(ast.NodeVisitor):
 
         self.generic_visit(node)
 
-    # -- guards -----------------------------------------------------------
+    # -- statements, in execution order -----------------------------------
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.visit(node.value)
+        for target in node.targets:
+            self._visit_target(target)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._visit_all([node.value])
+        if self.eager_annotations and not self.scopes:
+            self.visit(node.annotation)
+
+        if node.value is not None:
+            self._visit_target(node.target)
+        else:
+            # a bare annotation binds nothing
+            self.visit(node.target)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        # `x += 1` reads x before assigning it
+        self.visit(node.value)
+        target = node.target
+        if isinstance(target, ast.Name):
+            self._read(target.id, target.lineno)
+        elif isinstance(target, ast.Subscript):
+            self._namespace_read(target)
+
+        self._visit_target(target)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        if all(scope.kind == "comprehension" for scope in self.scopes):
+            # binds in the enclosing scope; inside a comprehension it may not run at all
+            names = _target_names(node.target)
+            if self.scopes:
+                self.maybe_bound |= names
+            else:
+                self._bind(names)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        self._visit_all(node.targets)
+        if not self.scopes:
+            for target in node.targets:
+                self.bound_now -= _target_names(target)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self._bind(alias.asname or alias.name.split(".")[0] for alias in node.names)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._bind(alias.asname or alias.name for alias in node.names if alias.name != "*")
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        before = set(self.bound_now)
+        self._visit_target(node.target)
+        self._visit_all(node.body)
+        self._visit_all(node.orelse)
+        # the body may not run at all
+        self.bound_now = before
+
+    visit_AsyncFor = visit_For
+
+    def visit_While(self, node: ast.While) -> None:
+        when_true, _ = _guards(node.test)
+        self.visit(node.test)
+        before = set(self.bound_now)
+        self._with_guards(when_true, node.body)
+        self._visit_all(node.orelse)
+        self.bound_now = before
 
     def visit_If(self, node: ast.If) -> None:
         when_true, when_false = _guards(node.test)
         self.visit(node.test)
-        self._with_guards(when_true, node.body)
-        self._with_guards(when_false, node.orelse)
+        self._branches(
+            set(self.bound_now),
+            [lambda: self._with_guards(when_true, node.body), lambda: self._with_guards(when_false, node.orelse)],
+        )
 
     def visit_IfExp(self, node: ast.IfExp) -> None:
         when_true, when_false = _guards(node.test)
@@ -426,15 +619,8 @@ class _Reads(ast.NodeVisitor):
         self._with_guards(when_true, [node.body])
         self._with_guards(when_false, [node.orelse])
 
-    def visit_While(self, node: ast.While) -> None:
-        when_true, _ = _guards(node.test)
-        self.visit(node.test)
-        self._with_guards(when_true, node.body)
-        for child in node.orelse:
-            self.visit(child)
-
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
-        # `"x" in locals() and x`: each operand only runs when the ones before it allowed it
+        # Short-circuiting means earlier operands can guard later ones, e.g. `"x" in locals() and x`.
         proven: frozenset[str] = frozenset()
         for value in node.values:
             self._with_guards(proven, [value])
@@ -445,72 +631,112 @@ class _Reads(ast.NodeVisitor):
                 proven |= when_false
 
     def visit_Try(self, node: ast.Try) -> None:
+        # also handles `try/except*` (ast.TryStar, Python 3.11+), which has the same fields
+        before = set(self.bound_now)
+        previous = self.all_guarded
         if any(_catches_name_error(handler) for handler in node.handlers):
-            previous = self.all_guarded
             self.all_guarded = True
-            for child in node.body:
-                self.visit(child)
 
+        def main() -> None:
+            self._visit_all(node.body)
             self.all_guarded = previous
-        else:
-            for child in node.body:
-                self.visit(child)
+            self._visit_all(node.orelse)
 
-        for after in [*node.handlers, *node.orelse, *node.finalbody]:
-            self.visit(after)
+        def handler_branch(handler: ast.ExceptHandler) -> typing.Callable[[], None]:
+            def run() -> None:
+                # the exception can happen before anything in the body ran
+                self._visit_all([handler.type])
+                if handler.name:
+                    self._bind([handler.name])
+
+                self._visit_all(handler.body)
+
+            return run
+
+        self._branches(before, [main, *(handler_branch(handler) for handler in node.handlers)])
+        self.all_guarded = previous
+        self._visit_all(node.finalbody)
+
+    def visit_TryStar(self, node: typing.Any) -> None:
+        # ast.TryStar only exists on Python 3.11+, so it is not named in the signature
+        self.visit_Try(node)
+
+    def visit_With(self, node: ast.With | ast.AsyncWith) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self._visit_target(item.optional_vars)
+
+        self._visit_all(node.body)
+
+    visit_AsyncWith = visit_With
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+
+        def case_branch(case: ast.match_case) -> typing.Callable[[], None]:
+            def run() -> None:
+                self.visit(case.pattern)
+                self._bind(_Bindings().collect([case.pattern]).bound)
+                self._visit_all([case.guard, *case.body])
+
+            return run
+
+        # no case may match, so the state before the match is one of the branches
+        self._branches(set(self.bound_now), [lambda: None, *(case_branch(case) for case in node.cases)])
 
     # -- scopes -----------------------------------------------------------
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
-        for child in [*node.args.defaults, *node.args.kw_defaults]:
-            if child is not None:
-                self.visit(child)
-
+        # defaults, decorators and (before Python 3.14) annotations are evaluated where the function is defined
+        self._visit_all([*node.args.defaults, *node.args.kw_defaults])
         if isinstance(node, ast.Lambda):
-            self._in_scope(_arguments(node.args), [node.body])
+            self._in_scope(_Scope(_arguments(node.args), "function"), [node.body])
             return
 
-        for decorator in node.decorator_list:
-            self.visit(decorator)
+        self._visit_all(node.decorator_list)
+        if self.eager_annotations:
+            self._visit_all(_annotations(node.args, node.returns))
 
         bindings = _Bindings().collect(node.body)
         bound = (bindings.bound | _arguments(node.args)) - bindings.declared_global
-        self._in_scope(bound, node.body)
+        self._in_scope(_Scope(bound, "function"), node.body)
+        self._bind([node.name])
 
     visit_FunctionDef = _visit_function
     visit_AsyncFunctionDef = _visit_function
     visit_Lambda = _visit_function
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        for child in [*node.decorator_list, *node.bases, *node.keywords]:
-            self.visit(child)
-
+        self._visit_all([*node.decorator_list, *node.bases, *node.keywords])
         bindings = _Bindings().collect(node.body)
-        self._in_scope(bindings.bound - bindings.declared_global, node.body)
+        self._in_scope(_Scope(bindings.bound - bindings.declared_global, "class"), node.body)
+        self._bind([node.name])
 
     def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
-        bound: set[str] = set()
-        for generator in node.generators:
-            bound |= _target_names(generator.target)
+        # The first iterable is evaluated outside the comprehension; every later part runs inside it, in order.
+        self.visit(node.generators[0].iter)
 
-        # the filters (`if ...`) guard the element expression
+        scope = _Scope(set(), "comprehension")
+        self.scopes.append(scope)
         proven: frozenset[str] = frozenset()
-        for generator in node.generators:
-            for condition in generator.ifs:
-                proven |= _guards(condition)[0]
+        for index, generator in enumerate(node.generators):
+            if index > 0:
+                self._with_guards(proven, [generator.iter])
 
-        self.local_scopes.append(bound)
-        for generator in node.generators:
-            self.visit(generator.iter)
+            self.visit(generator.target)
+            scope.bound |= _target_names(generator.target)
             for condition in generator.ifs:
-                self.visit(condition)
+                # earlier filters guard later filters and the element expression
+                self._with_guards(proven, [condition])
+                proven |= _guards(condition)[0]
 
         if isinstance(node, ast.DictComp):
             self._with_guards(proven, [node.key, node.value])
         else:
             self._with_guards(proven, [node.elt])
 
-        self.local_scopes.pop()
+        self.scopes.pop()
 
     visit_ListComp = _visit_comprehension
     visit_SetComp = _visit_comprehension
@@ -519,12 +745,14 @@ class _Reads(ast.NodeVisitor):
 
 
 def analyze_code(code: str) -> tuple[list[_Use], list[_Use], bool]:
-    """Find the context reads in compiled template code: (name reads, string lookups, has star import)."""
+    """Return `(name_reads, string_lookups, has_star_import)` for compiled template code."""
     tree = ast.parse(code)
     bindings = _Bindings().collect(tree.body)
-    module_bound = bindings.bound | _globally_assigned(tree)
+    always_bound = _globally_assigned(tree)
+    # Python 3.14 evaluates annotations lazily, as does `from __future__ import annotations`
+    eager_annotations = sys.version_info < (3, 14) and not _has_future_annotations(tree)
 
-    reads = _Reads(module_bound)
+    reads = _Reads(bindings.bound | always_bound, always_bound, eager_annotations)
     reads.visit(tree)
     return reads.uses, reads.lookups, bindings.star_import
 
@@ -535,7 +763,7 @@ def analyze_code(code: str) -> tuple[list[_Use], list[_Use], bool]:
 
 
 def _engine(path: str, delimiters: str) -> typing.Any:
-    """A fresh engine configured like py4web's own, so nothing comes from a stale cache."""
+    """Create a fresh Renoir engine with `reload=True` to avoid stale cached templates."""
     opening, closing = delimiters.split(" ")
     return py4web.core.Renoir(path=path, delimiters=(opening, closing), reload=True)
 
@@ -549,7 +777,7 @@ def _display_path(file_path: str, root: str) -> str:
 
 
 def _compile(engine: typing.Any, filename: str, scope: AnyDict) -> tuple[str, typing.Any, str]:
-    """Compile a template with all its includes into Python source: (code, parser, file path)."""
+    """Compile a template and its includes to Python source, returning `(code, parser, file_path)`."""
     file_path = os.path.join(*engine.preload(filename))
     source = engine.prerender(engine.load(file_path), file_path)
     parser = engine.parser_cls(
@@ -559,32 +787,33 @@ def _compile(engine: typing.Any, filename: str, scope: AnyDict) -> tuple[str, ty
 
 
 def _dependency_files(engine: typing.Any, dependencies: dict[str, tuple[str, AnyDict]]) -> set[str]:
-    """The files of a template's includes and extends, to notice when one of them changes."""
+    """Return the file paths of a template's `extend` and `include` dependencies."""
     return {os.path.join(*engine.preload(name, **params)) for name, params in dependencies.values()}
 
 
-def analyze_template(
-    filename: str,
-    path: str = ".",
-    delimiters: str = "[[ ]]",
-    context: AnyDict | None = None,
-) -> TemplateAnalysis:
-    """
-    Compile a template the way py4web does and list the names it reads from its context.
+class DynamicTemplateError(ValueError):
+    """Raised for an `include` or `extend` whose filename is an expression evaluated at render time."""
 
-    `context` is only needed for templates that take an `include` or `extend` filename from a variable.
+
+def analyze_template(filename: str, path: str = ".", delimiters: str = "[[ ]]") -> TemplateAnalysis:
+    """
+    Compile a template the way py4web does and list the variables it reads from the render context.
+
+    `filename` is resolved against `path`, as `py4web.core.render` does. A template whose `include` or `extend`
+    filename is an expression (`[[include choose_partial()]]`) raises `DynamicTemplateError`: evaluating it here
+    could pick a different file than the render does, or repeat its side effects.
     """
     engine = _engine(path, delimiters)
-    dynamic = False
     try:
-        # an empty scope fails only when an include or extend filename needs a context variable
-        code, parser, file_path = _compile(engine, filename, {})
+        # no names and no builtins, so a filename expression fails instead of running
+        code, parser, file_path = _compile(engine, filename, {"__builtins__": {}})
     except TemplateError as error:
-        if context is None or getattr(error, "message", "") != "Invalid template filename":
+        if getattr(error, "message", "") != "Invalid template filename":
             raise
 
-        dynamic = True
-        code, parser, file_path = _compile(_engine(path, delimiters), filename, dict(context))
+        raise DynamicTemplateError(
+            f"{filename}: an include or extend filename is computed at render time, so it cannot be analysed"
+        ) from error
 
     reference = parser.content.reference()
     root = path if os.path.isdir(path) else os.path.dirname(file_path)
@@ -592,19 +821,27 @@ def analyze_template(
     def locate(lineno: int) -> Location:
         try:
             source_file, lines = reference[lineno - 1]
-            return Location(_display_path(str(source_file), root), int(lines[0]))
+            source = str(source_file)
+            return Location(_display_path(source, root), int(lines[0]), os.path.realpath(source))
         except (IndexError, TypeError, ValueError):
-            return Location(_display_path(file_path, root), 0)
+            return Location(_display_path(file_path, root), 0, os.path.realpath(file_path))
 
     uses, lookups, star_import = analyze_code(code)
     required: dict[str, list[Location]] = {}
     optional: dict[str, list[Location]] = {}
+    output_keys: dict[str, list[Location]] = {}
     for use in [*uses, *lookups]:
         if use.name == parser.writer:
-            # Renoir's own output writer, which it adds to every render
+            # Skip Renoir's internal output writer, which is always injected at render time.
             continue
 
-        bucket = optional if use.guarded else required
+        if use.guarded:
+            bucket = optional
+        elif use.namespace == "__vars__":
+            bucket = output_keys
+        else:
+            bucket = required
+
         locations = bucket.setdefault(use.name, [])
         location = locate(use.lineno)
         if location not in locations:
@@ -618,8 +855,8 @@ def analyze_template(
         required=required,
         optional={name: places for name, places in optional.items() if name not in required},
         files=frozenset(files),
+        output_keys=output_keys,
         has_star_import=star_import,
-        dynamic=dynamic,
     )
 
 
@@ -629,7 +866,7 @@ def analyze_template(
 
 
 def available_names(context: AnyDict, path: str = ".", delimiters: str = "[[ ]]") -> set[str]:
-    """Every name a template can read when rendered with `context`, including what Renoir adds."""
+    """Return all names available to a template for `context`, including Renoir injectors and builtins."""
     engine = _engine(path, delimiters)
     probe = dict(context)
     probe["__writer__"] = None
@@ -649,16 +886,25 @@ def missing_variables(
     path: str = ".",
     delimiters: str = "[[ ]]",
 ) -> dict[str, list[Location]]:
-    """The required template names that `context` does not provide."""
+    """Return the required template variables missing from `context`; `__vars__` keys are shown as `__vars__["x"]`."""
     if analysis.has_star_import:
         return {}
 
     available = available_names(context, path, delimiters)
-    return {name: places for name, places in analysis.required.items() if name not in available}
+    missing = {name: places for name, places in analysis.required.items() if name not in available}
+
+    # py4web's __vars__ is the controller output only, without what fixtures inject
+    output = context.get("__vars__")
+    if isinstance(output, dict):
+        for key, places in analysis.output_keys.items():
+            if key not in output:
+                missing[f'__vars__["{key}"]'] = places
+
+    return missing
 
 
 class _AnalysisCache:
-    """Analyses per template, kept until one of the template's source files changes."""
+    """Cache template analyses until any of their source files change on disk."""
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str, str], tuple[TemplateAnalysis, dict[str, int]]] = {}
@@ -675,7 +921,7 @@ class _AnalysisCache:
 
         return mtimes
 
-    def get(self, filename: str, path: str, delimiters: str, context: AnyDict) -> TemplateAnalysis:
+    def get(self, filename: str, path: str, delimiters: str) -> TemplateAnalysis:
         key = (filename, path, delimiters)
         with self._lock:
             entry = self._entries.get(key)
@@ -683,10 +929,9 @@ class _AnalysisCache:
         if entry and self._mtimes(entry[1]) == entry[1]:
             return entry[0]
 
-        analysis = analyze_template(filename, path, delimiters, context)
-        if not analysis.dynamic:
-            with self._lock:
-                self._entries[key] = (analysis, self._mtimes(analysis.files))
+        analysis = analyze_template(filename, path, delimiters)
+        with self._lock:
+            self._entries[key] = (analysis, self._mtimes(analysis.files))
 
         return analysis
 
@@ -732,7 +977,8 @@ def _request_path() -> str | None:
 def _check(
     filename: str, context: AnyDict, path: str, delimiters: str
 ) -> tuple[TemplateAnalysis, dict[str, list[Location]]]:
-    analysis = _cache.get(os.path.join(path, filename), path, delimiters, context)
+    # the filename is resolved against `path` inside the engine, exactly as py4web's render does
+    analysis = _cache.get(filename, path, delimiters)
     missing = missing_variables(analysis, context, path, delimiters)
     return analysis, missing
 
@@ -743,7 +989,7 @@ def check_render(
     path: str = ".",
     delimiters: str = "[[ ]]",
 ) -> TemplateVariableReport | None:
-    """Compare a template with the context it is about to be rendered with; None when nothing is missing."""
+    """Check a template against `context` and return a report, or None if nothing is missing."""
     analysis, missing = _check(filename, context, path, delimiters)
     if not missing:
         return None
@@ -752,7 +998,7 @@ def check_render(
 
 
 class _RenderHook:
-    """Wraps `py4web.core.render`, which `Template.on_success` calls with the final context."""
+    """Wraps `py4web.core.render` so each render is checked against the final render context."""
 
     def __init__(self) -> None:
         self.original: typing.Callable[..., str] | None = None
@@ -771,26 +1017,31 @@ class _RenderHook:
         if self.original is None:  # pragma: no cover - only reachable after an unusual uninstall race
             raise RuntimeError("template check render hook called while not installed")
 
-        if content is None and filename and context is not None:
-            self.check(filename, context, path, delimiters)
+        if content is None and filename:
+            # py4web renders a missing context as an empty one
+            self.check(filename, context or {}, path, delimiters)
 
         return self.original(
             content=content, filename=filename, path=path, context=context, delimiters=delimiters, **kwargs
         )
 
     def check(self, filename: str, context: AnyDict, path: str, delimiters: str) -> None:
-        """Check one render, record it for template coverage and pass a report to the handler."""
+        """Analyze one render, record it for template coverage, and pass any missing variables to the handler."""
         file_path = os.path.realpath(os.path.join(path, filename))
         try:
             analysis, missing = _check(filename, context, path, delimiters)
         except Exception:
-            # the check must never break a page; py4web's own render reports real template errors
+            # Never break rendering on analysis errors; let py4web report real template errors itself.
             logger.debug("Could not check template %s", filename, exc_info=True)
             self.recorder.record(RenderRecord(file_path, frozenset(), frozenset(), error=True))
             return
 
         files = frozenset(os.path.realpath(file) for file in analysis.files)
-        self.recorder.record(RenderRecord(file_path, files - {file_path}, frozenset(missing)))
+        # each missing name with the files that read it, so a report can attribute it to the right partial
+        sources = frozenset(
+            (name, location.path or file_path) for name, locations in missing.items() for location in locations
+        )
+        self.recorder.record(RenderRecord(file_path, files - {file_path}, sources))
         if missing:
             self.handler(TemplateVariableReport(analysis.template, missing, request_path=_request_path()))
 
@@ -799,7 +1050,7 @@ class _RenderHook:
         self.recorder = TemplateCoverageRecorder(coverage_file or data_file_from_env())
         if self.original is None:
             self.original = py4web.core.render
-            # swapping a module's function at runtime: setattr, because the checkers pin the attribute to the original
+            # Use setattr because static type checkers reject direct reassignment of imported functions.
             setattr(py4web.core, "render", self.render)
 
     def uninstall(self) -> None:
@@ -823,7 +1074,7 @@ ON_VALUES = frozenset({"1", "on", "true", "yes", "log"})
 
 
 def template_check_from_env() -> typing.Literal["log", "raise"] | None:
-    """The mode in `PY4WEB_TEMPLATE_CHECK`: "1" or "log" logs, "raise" raises; None when it is unset or off."""
+    """Return the mode from `PY4WEB_TEMPLATE_CHECK` ("log" or "raise"), or None if unset or disabled."""
     value = os.environ.get(ENV_CHECK, "").strip().lower()
     if value in OFF_VALUES:
         return None
@@ -837,28 +1088,31 @@ def template_check_from_env() -> typing.Literal["log", "raise"] | None:
 
 def install_template_check(mode: TemplateCheckMode = "log", coverage_file: str | None = None) -> None:
     """
-    Check every template render for variables its context lacks.
+    Install the render hook to check templates for missing variables.
 
-    `mode` is "log" (a warning on the `py4web_debug.template_check` logger), "raise"
-    (`MissingTemplateVariablesError`, useful in tests) or a callable that receives the `TemplateVariableReport`.
+    `mode` can be `"log"` (log warnings on `py4web_debug.template_check`),
+    `"raise"` (raise `MissingTemplateVariablesError`), or a callable taking a
+    `TemplateVariableReport`.
 
-    `coverage_file` (default: `$PY4WEB_TEMPLATE_COVERAGE_FILE`, or a fixed file in the temp folder) is the base path
-    of the template coverage data; each process appends the templates it rendered to `<coverage_file>.<host>.<pid>`.
+    `coverage_file` sets the base path for template coverage data (defaults to
+    `PY4WEB_TEMPLATE_COVERAGE_FILE`, or a file in the system temp folder). Each
+    process appends to `<coverage_file>.<host>.<pid>`.
     """
     _hook.install(mode, coverage_file)
 
 
 def template_coverage() -> TemplateCoverageRecorder:
-    """The renders this process recorded since the template check was installed."""
+    """Return the active `TemplateCoverageRecorder` for this process."""
     return _hook.recorder
 
 
 def uninstall_template_check() -> None:
-    """Stop checking template renders."""
+    """Remove the render hook and stop checking template renders."""
     _hook.uninstall()
 
 
 __all__ = [
+    "DynamicTemplateError",
     "Location",
     "MissingTemplateVariablesError",
     "TemplateAnalysis",

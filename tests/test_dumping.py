@@ -4,7 +4,13 @@ import pytest
 from dotmap import DotMap
 from pytest import MonkeyPatch
 
-from src.py4web_debug.dumping import DDJsonEncoder, DumpDieError, DumpSerializationError, dd, dump
+from src.py4web_debug.dumping import (
+    DDJsonEncoder,
+    DumpDieError,
+    DumpSerializationError,
+    dd,
+    dump,
+)
 
 
 def _sample_dotmap() -> DotMap:

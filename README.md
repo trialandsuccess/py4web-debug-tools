@@ -32,9 +32,10 @@ template_coverage_file?: str)`:
       `debugbar_slow_threshold_ms`: amount of milliseconds an SQL query has to take before it is considered a 'slow query' in the
       debug bar.  
       `set_env_var`: set the `PY4WEB_DEBUG` environment variable to `True` when enabling the debug tools.  
-      `template_check`: report template variables that the render context does not provide (see below). Defaults to
-      `$PY4WEB_TEMPLATE_CHECK`, off when unset.  
-      `template_coverage_file`: record which templates were rendered, for the template coverage report (see below).
+      `template_check`: warn or raise when a template reads variables missing from the render context (see below).
+      Defaults to `PY4WEB_TEMPLATE_CHECK`, or off when unset.  
+      `template_coverage_file`: base path for template coverage data. Defaults to `PY4WEB_TEMPLATE_COVERAGE_FILE`,
+      or a file in the system temp folder.
     - `debug_bar`: this Fixture can be used on py4web actions to enable the bar for that page.
 - `catch(*)`: Data and a stacktrace of where `catch()` is called can be found in the catch tab of the debug bar.
 - `dump(*)`: convert objects to JSON, with a more capable converter than the default json.dumps (e.g. it works better
@@ -47,37 +48,58 @@ template_coverage_file?: str)`:
 
 ## Template check
 
-Reports template variables that a render does not provide, e.g. a controller that forgets a key only used in an
-`[[else:]]` branch. Every branch of the template (with its `extend`s and `include`s) is checked on each render, against
-the real final context, so values from fixtures, `Inject` and Template subclasses count.
-Optional reads (`locals().get("x")`, `"x" in locals()`, names under such a guard, `try/except NameError`) are skipped.
+Checks each template render for variables missing from the render context, such as a key a controller forgot to return
+because it is only used in an `[[else:]]` branch. It inspects every branch of the compiled template, including layouts
+and partials pulled in through `extend` and `include`. Because the check runs against the final render context, values
+added by fixtures, `Inject`, and `Template` subclasses are included.
+
+Optional lookups like `locals().get("x")`, guarded reads such as `[[if "x" in locals():]][[=x]][[pass]]`, reads
+inside `try`/`except NameError`, and reads of a name the template assigns in only some branches are ignored. A
+template whose `include` or `extend` filename is computed at render time (`[[include choose_partial()]]`) is not
+analysed; the report lists it as one that could not be analysed.
 
 ```sh
-PY4WEB_TEMPLATE_CHECK=1 py4web run apps   # 1 logs a warning per bad render; "raise" shows an error page instead
-# render your pages: browser tests, clicking around, ...
-py4web-templates report                    # templates never rendered + variables that were missing
+# Use 1 (or "log") to log warnings, or "raise" to show an error page instead
+PY4WEB_TEMPLATE_CHECK=1 py4web run apps
+
+# Exercise your pages (browser tests, manual browsing, etc.), then print the coverage report:
+py4web-templates report
 ```
+
+Example warning output:
 
 ```
 Template missing.html (request /template_demo/missing) reads variables that its render context does not provide:
   - empty_message: missing.html:7
 ```
 
-`tools.enable()` reads `PY4WEB_TEMPLATE_CHECK` on every call, even with `enabled=False`, so a container can switch the
-check on while production leaves it unset. In code, `tools.enable(db, template_check="log")` does the same, but only
-when the debug tools are enabled. Try it on the demo app: `PY4WEB_TEMPLATE_CHECK=1 py4web run examples`, then open
+`tools.enable()` always checks `PY4WEB_TEMPLATE_CHECK`, even when `enabled=False`. That lets you enable the check in a
+test or staging container while leaving production untouched. You can also turn it on in code with
+`tools.enable(db, template_check="log")` (or `"raise"`), which only takes effect when `enabled=True`.
+
+To try it on the bundled demo app, run `PY4WEB_TEMPLATE_CHECK=1 py4web run examples` and open
 http://127.0.0.1:8000/template_demo.
 
-`report` measures the `templates` folders of the apps that rendered something, and clears the recorded data so the
-next run starts fresh. A layout or partial counts as covered when a rendered template extends or includes it.
+### Template coverage
 
-Options for Docker and CI:
+While the template check is active, each process records which templates were rendered (including extended layouts and
+included partials) along with any missing variables. Running `py4web-templates report` prints which templates were never
+rendered, lists any missing variables, and clears the coverage data for the next run. By default it scans the
+`templates` folders of apps that rendered at least one page.
 
-- `PY4WEB_TEMPLATE_COVERAGE_FILE`: where renders are recorded (default: a fixed file in the temp folder). Each process
-  appends to its own `<file>.<host>.<pid>` straight away, so several processes can record into one run;
-- `report --root 'apps/*/templates'`: measure these folders, so an app that rendered nothing shows up too;
-- `report --fail-under 80`, `--fail-on-missing`: exit 2 when coverage is too low, or a render lacked a variable;
-- `report --json out.json`, `--omit PATTERN`, `--keep` (do not clear the data), and `erase`.
+Useful options for Docker and CI:
+
+- `PY4WEB_TEMPLATE_COVERAGE_FILE`: Base path for template coverage data (defaults to a file in the system temp folder).
+  Each process writes to its own `<path>.<host>.<pid>.jsonl` file, so multiple worker processes can record into the
+  same run. A failed write is logged once and never breaks the page.
+- `report --root 'apps/*/templates'`: Scan specific template folders instead of only apps that rendered something, so
+  apps that rendered nothing still show up. Repeatable. A root that matches no folder is an error.
+- `report --fail-under 80`: Exit with code 2 if template coverage is below 80%.
+- `report --fail-on-missing`: Exit with code 2 if any render had missing variables.
+- `report --json out.json`: Write the report as JSON to `out.json`.
+- `report --omit PATTERN`: Exclude templates matching a glob pattern. Repeatable. `--root` and `--omit` also limit
+  which missing variables are reported; each one is listed under the file that reads it.
+- `report --keep`: Keep the coverage data instead of clearing it. Use `py4web-templates erase` to clear it manually.
 
 ### Static analysis
 
@@ -85,7 +107,8 @@ Options for Docker and CI:
 py4web-templates analyze apps/myapp/templates [page.html ...]
 ```
 
-Lists the required and optional variables each template reads, with `file:line`, without running anything.
+Lists the required and optional variables each template reads, along with `file:line` locations, without running the
+app.
 
 ## Example:
 

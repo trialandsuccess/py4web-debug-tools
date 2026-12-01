@@ -1,14 +1,16 @@
 """
-Record which templates were rendered during a run, and report the ones that never were.
+Track which templates are rendered during a run and report uncovered templates.
 
-The render hook of the template check calls `record()` for every template it checks. Each record holds the
-rendered template, every file it pulled in (extended layouts and included partials) and the variables its context
-lacked. A partial counts as covered when a rendered template includes it, because its reads were checked against a
-real render context as well.
+For every checked render, the template check hook calls `record()` with the
+rendered template, any layouts or partials it extends or includes, and any
+missing variables. Layouts and partials count as covered once a rendered
+template pulls them in, since their variables are checked against that render
+context as well.
 
-Like coverage.py, every process writes its own data file next to the base path (`<base>.<host>.<pid>`), so several
-processes can record into one run. The base path is `$PY4WEB_TEMPLATE_COVERAGE_FILE`, or a fixed file in the temp
-folder, so the basic case needs no configuration:
+Each process appends to its own `<base>.<host>.<pid>` file so multiple worker
+processes can record into the same run without locking. By default `<base>`
+comes from `PY4WEB_TEMPLATE_COVERAGE_FILE`, falling back to a file in the
+system temp folder:
 
     PY4WEB_TEMPLATE_CHECK=1 py4web run apps
     py4web-templates report
@@ -18,7 +20,9 @@ import dataclasses
 import fnmatch
 import glob
 import json
+import logging
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -28,98 +32,128 @@ ENV_DATA_FILE = "PY4WEB_TEMPLATE_COVERAGE_FILE"
 DEFAULT_DATA_FILE = os.path.join(tempfile.gettempdir(), "py4web-template-check", "renders")
 TEMPLATE_EXTENSIONS = (".html", ".htm")
 
+logger = logging.getLogger("py4web_debug.template_coverage")
+
 
 @dataclasses.dataclass(frozen=True)
 class RenderRecord:
-    """One checked render: the template, the files it pulled in and the variables its context lacked."""
+    """Record of a single checked render, its dependency files, and any missing variables."""
 
     template: str
     files: frozenset[str]
-    missing: frozenset[str]
-    # the analysis failed, so the template's variables were not checked
+    # (variable, file that reads it) for each variable missing from the render context
+    missing: frozenset[tuple[str, str]]
+    # True when template analysis failed, so variables could not be checked.
     error: bool = False
 
     def as_json(self) -> str:
-        """Serialize the record as one line of the data file."""
+        """Serialize the record as one JSON line."""
         return json.dumps(
             {
                 "template": self.template,
                 "files": sorted(self.files),
-                "missing": sorted(self.missing),
+                "missing": sorted([name, source] for name, source in self.missing),
                 "error": self.error,
             }
         )
 
     @classmethod
     def from_json(cls, line: str) -> "RenderRecord":
-        """Read a record written by `as_json`."""
+        """Deserialize a record written by `as_json()`."""
         data = json.loads(line)
         return cls(
             template=data["template"],
             files=frozenset(data["files"]),
-            missing=frozenset(data["missing"]),
+            missing=frozenset((name, source) for name, source in data["missing"]),
             error=bool(data.get("error", False)),
         )
 
 
 class TemplateCoverageRecorder:
-    """Append each distinct render record once per process to this process's data file."""
+    """Write each distinct render record once per process to that process's coverage file."""
 
     def __init__(self, data_file: str | None) -> None:
-        """Record to `<data_file>.<host>.<pid>`, or only in memory when `data_file` is None."""
+        """Write records to `<data_file>.<host>.<pid>.jsonl`, or keep them in memory only if `data_file` is None."""
         self.data_file = data_file
         self.records: set[RenderRecord] = set()
+        # the records already in this process's coverage file, and which file that is
+        self._written: set[RenderRecord] = set()
+        self._written_to: str | None = None
+        self._warned = False
         self._lock = threading.Lock()
 
     def process_file(self) -> str | None:
-        """This process's data file; the pid is read at write time, so forked workers each get their own."""
+        """Return this process's coverage file path (reading the PID on each call to handle forks)."""
         if not self.data_file:
             return None
 
-        return f"{self.data_file}.{socket.gethostname()}.{os.getpid()}"
+        return process_file_path(self.data_file, socket.gethostname(), os.getpid())
 
     def record(self, record: RenderRecord) -> None:
-        """Keep the record and append it to the data file when this process has not seen it before."""
+        """Store `record` and append it to the coverage file if that file does not have it yet."""
         with self._lock:
-            if record in self.records:
-                return
-
             self.records.add(record)
             target = self.process_file()
             if target is None:
                 return
 
-            os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-            with open(target, "a", encoding="utf-8") as file:
-                file.write(record.as_json() + "\n")
+            if target != self._written_to or not os.path.exists(target):
+                # a forked worker, or `report`/`erase` removed the file: the next run starts from scratch
+                self._written = set()
+                self._written_to = target
+
+            if record in self._written:
+                return
+
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+                with open(target, "a", encoding="utf-8") as file:
+                    file.write(record.as_json() + "\n")
+            except OSError as error:
+                # coverage is a side channel: never let it break a page. A later render tries to write again.
+                if not self._warned:
+                    logger.warning("Could not write template coverage data to %s: %s", target, error)
+                    self._warned = True
+
+                return
+
+            self._written.add(record)
 
     def rendered(self) -> set[str]:
-        """Templates this process rendered."""
+        """Return the templates rendered directly by this process."""
         with self._lock:
             return {record.template for record in self.records}
 
     def covered(self) -> set[str]:
-        """Template files this process checked: rendered templates and everything they pulled in."""
+        """Return all template files covered by this process, including extended layouts and included partials."""
         with self._lock:
             return {file for record in self.records for file in record.files | {record.template}}
 
 
 def data_file_from_env() -> str:
-    """The base path of the coverage data: `$PY4WEB_TEMPLATE_COVERAGE_FILE`, or a fixed file in the temp folder."""
+    """Return the coverage data base path from `PY4WEB_TEMPLATE_COVERAGE_FILE`, or the default temp path."""
     return os.environ.get(ENV_DATA_FILE) or DEFAULT_DATA_FILE
 
 
-def data_files(data_file: str) -> list[str]:
-    """Every per-process data file for a base path (and the base path itself, when it exists)."""
-    files = sorted(glob.glob(glob.escape(data_file) + ".*"))
-    if os.path.isfile(data_file):
-        files.insert(0, data_file)
+def process_file_path(data_file: str, host: str, pid: int) -> str:
+    """Return the coverage file one process writes to: `<data_file>.<host>.<pid>.jsonl`."""
+    return f"{data_file}.{host}.{pid}.jsonl"
 
-    return files
+
+def data_files(data_file: str) -> list[str]:
+    """Return the per-process coverage files for `data_file`; other files with the same prefix are left alone."""
+    folder, base = os.path.split(data_file)
+    pattern = re.compile(re.escape(base) + r"\..+\.\d+\.jsonl\Z")
+    try:
+        names = os.listdir(folder or ".")
+    except FileNotFoundError:
+        return []
+
+    return sorted(os.path.join(folder, name) for name in names if pattern.match(name))
 
 
 def load_records(data_file: str) -> list[RenderRecord]:
-    """Combine the records of every process that wrote to `data_file`."""
+    """Load and combine render records from every process file matching `data_file`."""
     records: list[RenderRecord] = []
     for file in data_files(data_file):
         with open(file, encoding="utf-8") as handle:
@@ -129,7 +163,7 @@ def load_records(data_file: str) -> list[RenderRecord]:
 
 
 def erase(data_file: str) -> int:
-    """Remove the data of a previous run; returns the number of files removed."""
+    """Delete all coverage files for `data_file` and return how many files were removed."""
     files = data_files(data_file)
     for file in files:
         os.remove(file)
@@ -137,12 +171,20 @@ def erase(data_file: str) -> int:
     return len(files)
 
 
-def find_templates(roots: typing.Iterable[str], omit: typing.Iterable[str] = ()) -> set[str]:
-    """Every template file below the roots (which may be globs), minus the paths matching an `omit` pattern."""
+def find_templates(roots: typing.Iterable[str], omit: typing.Iterable[str] = (), strict: bool = False) -> set[str]:
+    """
+    Return all template files under `roots` (which may contain globs), excluding `omit` patterns.
+
+    With `strict`, a root that matches no folder raises ValueError, so a typo cannot report 100% of nothing.
+    """
     omit = list(omit)
     templates: set[str] = set()
     for pattern in roots:
-        for root in sorted(glob.glob(pattern)) or [pattern]:
+        folders = [folder for folder in sorted(glob.glob(pattern)) if os.path.isdir(folder)]
+        if strict and not folders:
+            raise ValueError(f"Template root {pattern!r} matches no folder.")
+
+        for root in folders:
             for directory, _, names in os.walk(root):
                 for name in names:
                     if name.endswith(TEMPLATE_EXTENSIONS):
@@ -153,31 +195,31 @@ def find_templates(roots: typing.Iterable[str], omit: typing.Iterable[str] = ())
 
 @dataclasses.dataclass
 class TemplateCoverageReport:
-    """Which templates a run rendered, which it only reached through extend/include, and which it never checked."""
+    """Summary of rendered, included-only, and uncovered templates for a run."""
 
     templates: set[str]
     rendered: set[str]
     covered: set[str]
-    # template -> variables its render context lacked in at least one render
+    # Mapping of the file that reads a variable to the variables missing from its render context.
     missing: dict[str, set[str]]
-    # templates whose analysis failed, so their variables were not checked
+    # Templates that failed analysis, so their variables were not checked.
     errors: set[str]
 
     @property
     def uncovered(self) -> set[str]:
-        """Templates that were neither rendered nor pulled in by a rendered template."""
+        """Templates that were never rendered or pulled in via extend/include."""
         return self.templates - self.covered
 
     @property
     def percent(self) -> float:
-        """The share of templates that were checked, as a percentage."""
+        """Percentage of discovered templates that were covered."""
         if not self.templates:
             return 100.0
 
         return 100.0 * len(self.templates & self.covered) / len(self.templates)
 
     def as_dict(self, relative_to: str = ".") -> dict[str, typing.Any]:
-        """The report as plain data, e.g. to merge into another coverage report."""
+        """Return the report as a JSON-serializable dict."""
 
         def show(paths: typing.Iterable[str]) -> list[str]:
             return sorted(_display(path, relative_to) for path in paths)
@@ -196,7 +238,7 @@ class TemplateCoverageReport:
         }
 
     def format(self, relative_to: str = ".") -> str:
-        """A human-readable summary: uncovered templates, missing variables and the total."""
+        """Format the report as readable text."""
         data = self.as_dict(relative_to)
         lines: list[str] = []
         if data["uncovered"]:
@@ -228,7 +270,7 @@ def _display(path: str, relative_to: str) -> str:
 
 
 def _templates_folder(template: str) -> str:
-    """The `templates` folder a template lives in (the closest one up), or its own folder when there is none."""
+    """Return the nearest enclosing `templates` directory, or the file's own directory if none exists."""
     folder = os.path.dirname(template)
     while folder != os.path.dirname(folder):
         if os.path.basename(folder) == "templates":
@@ -240,8 +282,9 @@ def _templates_folder(template: str) -> str:
 
 
 def infer_roots(records: typing.Iterable[RenderRecord]) -> set[str]:
-    """The template folders of the apps that rendered something."""
-    return {_templates_folder(os.path.realpath(record.template)) for record in records}
+    """Infer template root directories from the rendered templates and the layouts and partials they used."""
+    files = {file for record in records for file in {record.template, *record.files}}
+    return {_templates_folder(os.path.realpath(file)) for file in files}
 
 
 def build_report(
@@ -249,9 +292,16 @@ def build_report(
     roots: typing.Iterable[str] = (),
     omit: typing.Iterable[str] = (),
 ) -> TemplateCoverageReport:
-    """Compare the recorded renders with every template below the roots (default: the folders that rendered)."""
+    """
+    Compare recorded renders against all templates under `roots` (inferred from `records` if omitted).
+
+    Missing variables and analysis errors are limited to the same templates, so `--root` and `--omit` scope the
+    whole report.
+    """
     records = list(records)
-    roots = list(roots) or sorted(infer_roots(records))
+    explicit = bool(list(roots))
+    templates = find_templates(list(roots) or sorted(infer_roots(records)), omit, strict=explicit)
+
     rendered: set[str] = set()
     covered: set[str] = set()
     missing: dict[str, set[str]] = {}
@@ -264,15 +314,16 @@ def build_report(
         if record.error:
             errors.add(template)
 
-        if record.missing:
-            missing.setdefault(template, set()).update(record.missing)
+        # attributed to the file that reads the variable, which may be a layout or partial
+        for name, source in record.missing:
+            missing.setdefault(os.path.realpath(source), set()).add(name)
 
     return TemplateCoverageReport(
-        templates=find_templates(roots, omit),
+        templates=templates,
         rendered=rendered,
         covered=covered,
-        missing=missing,
-        errors=errors,
+        missing={source: names for source, names in missing.items() if source in templates},
+        errors=errors & templates,
     )
 
 
@@ -287,4 +338,5 @@ __all__ = [
     "find_templates",
     "infer_roots",
     "load_records",
+    "process_file_path",
 ]

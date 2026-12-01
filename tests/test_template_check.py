@@ -2,6 +2,7 @@ import contextlib
 import json
 import logging
 import os
+import sys
 import typing
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from py4web.utils.factories import Inject
 from src.py4web_debug.core import DebugTools
 from src.py4web_debug.template_check import (
     ENV_CHECK,
+    DynamicTemplateError,
     Location,
     MissingTemplateVariablesError,
     TemplateVariableReport,
@@ -26,7 +28,9 @@ from src.py4web_debug.template_coverage import (
     ENV_DATA_FILE,
     RenderRecord,
     build_report,
+    erase,
     load_records,
+    process_file_path,
 )
 
 AnyDict = dict[str, typing.Any]
@@ -95,6 +99,16 @@ class InjectsLate(Fixture):
 
     def on_success(self, context: AnyDict) -> None:
         context["template_inject"]["late_helper"] = lambda: "late"
+
+
+class InjectsIntoTemplate(Fixture):
+    """Writes to `template_inject`, which reaches the render context but not `__vars__`."""
+
+    def __init__(self, **values: typing.Any) -> None:
+        self.values = values
+
+    def on_success(self, context: AnyDict) -> None:
+        context["template_inject"].update(self.values)
 
 
 class EditableTemplate(Template):
@@ -234,6 +248,7 @@ def test_function_locals_do_not_hide_missing_globals(app_folder: Path) -> None:
         "[[if not 'maybe' in locals():]]none[[else:]][[=maybe]][[pass]]",
         "[[if locals().get('maybe'):]][[=maybe.name]][[pass]]",
         "[[if locals().get('maybe') is not None:]][[=maybe]][[pass]]",
+        "[[if locals().get('maybe', None) is not None:]][[=maybe]][[pass]]",
         "[[if globals().get('maybe') and True:]][[=maybe]][[pass]]",
         "[[=maybe.gid if locals().get('maybe') else 'new']]",
         "[[='maybe' in locals() and maybe]]",
@@ -269,8 +284,8 @@ def test_optional_names_are_not_reported(
         "[[if 'other' in locals():]][[=maybe]][[pass]]",
         # catching something other than NameError
         "[[try:]][[=maybe]][[except KeyError:]]none[[pass]]",
-        # subscripting the namespace fails just like a plain read
-        "[[if False:]][[=__vars__['maybe']]][[pass]]",
+        # a non-None default makes the comparison true when maybe is missing
+        "[[if locals().get('maybe', 'fallback') is not None:]][[=maybe]][[pass]]",
     ],
 )
 def test_unguarded_reads_are_reported(app_folder: Path, reports: list[TemplateVariableReport], template: str) -> None:
@@ -312,18 +327,33 @@ def test_extend_include_and_block_are_followed(app_folder: Path, reports: list[T
     }
 
 
-def test_dynamic_include_uses_the_render_context(app_folder: Path, reports: list[TemplateVariableReport]) -> None:
+def test_dynamic_include_is_not_evaluated_by_the_check(app_folder: Path) -> None:
+    # evaluating `choose()` a second time could pick another file than the render, or repeat side effects
     write(
         app_folder,
         {
-            "page.html": "[[include partial]]",
+            "page.html": "[[include choose()]]",
             "partial.html": "[[if False:]][[=from_partial]][[pass]]",
         },
     )
+    calls: list[str] = []
 
-    run_action(app_folder, {"partial": "partial.html"})
+    def choose() -> str:
+        calls.append("called")
+        return "partial.html"
 
-    assert missing_names(reports) == {"from_partial"}
+    reports: list[TemplateVariableReport] = []
+    install_template_check(reports.append)
+    html = run_action(app_folder, {"choose": choose})
+
+    assert html == ""
+    assert calls == ["called"]
+    assert reports == []
+    assert [(record.template, record.error) for record in template_coverage().records] == [
+        (str(app_folder / "page.html"), True)
+    ]
+    with pytest.raises(DynamicTemplateError, match="computed at render time"):
+        analyze_template("page.html", str(app_folder))
 
 
 def test_changed_include_is_analysed_again(app_folder: Path, reports: list[TemplateVariableReport]) -> None:
@@ -490,7 +520,7 @@ def test_coverage_records_rendered_and_included_templates(app_folder: Path) -> N
 def test_coverage_combines_processes_and_marks_failed_analysis(app_folder: Path) -> None:
     coverage_templates(app_folder)
     data_file = app_folder / ".template_coverage"
-    other_process = Path(f"{data_file}.otherhost.123")
+    other_process = Path(process_file_path(str(data_file), "otherhost.example.com", 123))
     other_process.write_text(RenderRecord(str(app_folder / "never.html"), frozenset(), frozenset()).as_json() + "\n")
     write(app_folder, {"broken.html": "[[include 'missing.html']]"})
     install_template_check(lambda _: None, coverage_file=str(data_file))
@@ -586,3 +616,178 @@ def test_analyze_command_reports_templates_it_cannot_compile(
     assert exit_code == 1
     assert "broken.html: could not analyse" in output
     assert "  required  x" in output
+
+
+# ---------------------------------------------------------------------------
+# Execution order and scoping
+# ---------------------------------------------------------------------------
+
+
+def analysis_of(root: Path, template: str) -> tuple[set[str], set[str]]:
+    write(root, {"t.html": template})
+    analysis = analyze_template("t.html", str(root))
+    return set(analysis.required), set(analysis.optional)
+
+
+@pytest.mark.parametrize(
+    ("template", "required", "optional"),
+    [
+        # augmented assignment reads the name first
+        ("[[count += 1]]", {"count"}, set()),
+        # a read before the assignment still needs the render context
+        ("[[=label]][[label = 'x']]", {"label"}, set()),
+        # assigned on one path only: the read may need the render context
+        ("[[if flag:]][[label = 'x']][[pass]][[=label]]", {"flag"}, {"label"}),
+        # assigned on every path
+        ("[[if flag:]][[label = 'x']][[else:]][[label = 'y']][[pass]][[=label]]", {"flag"}, set()),
+        # a loop body may not run
+        ("[[for item in items:]][[last = item]][[pass]][[=last]]", {"items"}, {"last"}),
+        # assigned in the try body and in every handler
+        ("[[try:]][[value = int('1')]][[except ValueError:]][[value = 0]][[pass]][[=value]]", set(), set()),
+        # the first iterable is evaluated before the loop variable exists
+        ("[[=[item for item in item]]]", {"item"}, set()),
+        # later iterables see earlier loop variables
+        ("[[=[cell for row in rows for cell in row]]]", {"rows"}, set()),
+        # an earlier filter guards later clauses
+        ("[[=[x for x in [1] if 'maybe' in locals() for y in maybe]]]", set(), {"maybe"}),
+        # class-level names are not visible in methods
+        (
+            "[[class Box:]][[label = 'local']][[def show(self):]][[return label]][[pass]][[=Box().show()]]",
+            {"label"},
+            set(),
+        ),
+        # ...but they are in the class body
+        ("[[class Box:]][[label = 'local']][[upper = label.upper()]][[pass]]", set(), set()),
+        # function bodies run later, so any module-level assignment counts
+        ("[[def show():]][[return later]][[later = 1]][[=show()]]", set(), set()),
+        # a plain store into __vars__ does not need the key
+        ("[[__vars__['label'] = 'default']][[=__vars__['label']]]", set(), set()),
+    ],
+)
+def test_reads_follow_execution_order(app_folder: Path, template: str, required: set[str], optional: set[str]) -> None:
+    found_required, found_optional = analysis_of(app_folder, template)
+
+    assert found_required - {"__vars__"} == required
+    assert found_optional == optional
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="Python 3.14 evaluates annotations lazily")
+def test_eager_annotations_are_reads(app_folder: Path) -> None:
+    assert analysis_of(app_folder, "[[def show(value: ItemType) -> Result:]][[return value]]")[0] == {
+        "ItemType",
+        "Result",
+    }
+    lazy = "[[from __future__ import annotations]]\n[[def show(value: ItemType):]][[return value]]"
+    assert analysis_of(app_folder, lazy)[0] == set()
+
+
+def test_vars_subscript_is_checked_against_the_controller_output(
+    app_folder: Path, reports: list[TemplateVariableReport]
+) -> None:
+    # template_inject puts `label` in the render context, but __vars__ only holds the controller output
+    write(app_folder, {"page.html": "[[if False:]][[=__vars__['label']]][[pass]]"})
+
+    run_action(app_folder, {}, InjectsIntoTemplate(label="injected"))
+    run_action(app_folder, {"label": "returned"})
+
+    assert [set(report.missing) for report in reports] == [{'__vars__["label"]'}]
+
+
+# ---------------------------------------------------------------------------
+# The render hook
+# ---------------------------------------------------------------------------
+
+
+def test_relative_template_path_is_resolved_once(
+    app_folder: Path, reports: list[TemplateVariableReport], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(app_folder, {"templates/page.html": "[[if False:]][[=absent]][[pass]]"})
+    monkeypatch.chdir(app_folder)
+
+    py4web.core.render(filename="page.html", path="templates", context={})
+
+    assert missing_names(reports) == {"absent"}
+    assert [record.error for record in template_coverage().records] == [False]
+
+
+def test_render_without_context_is_checked(app_folder: Path, reports: list[TemplateVariableReport]) -> None:
+    write(app_folder, {"page.html": "[[if False:]][[=absent]][[pass]]"})
+
+    py4web.core.render(filename=str(app_folder / "page.html"))
+
+    assert missing_names(reports) == {"absent"}
+
+
+def test_unwritable_coverage_file_does_not_break_rendering(app_folder: Path, caplog: pytest.LogCaptureFixture) -> None:
+    write(app_folder, {"page.html": "ok", "other.html": "ok", "blocker": "a file, not a folder"})
+    install_template_check("raise", coverage_file=str(app_folder / "blocker" / ".template_coverage"))
+
+    with caplog.at_level(logging.WARNING, logger="py4web_debug.template_coverage"):
+        assert run_action(app_folder, {}) == "ok"
+        assert run_action(app_folder, {}, template="other.html") == "ok"
+
+    # warned once, not on every render
+    assert caplog.text.count("Could not write template coverage data") == 1
+
+
+def test_renders_are_recorded_again_after_the_data_is_cleared(app_folder: Path) -> None:
+    write(app_folder, {"page.html": "ok"})
+    data_file = str(app_folder / ".template_coverage")
+    install_template_check(lambda _: None, coverage_file=data_file)
+
+    run_action(app_folder, {})
+    erase(data_file)
+    run_action(app_folder, {})
+
+    assert [record.template for record in load_records(data_file)] == [str(app_folder / "page.html")]
+
+
+# ---------------------------------------------------------------------------
+# Coverage report scope and files
+# ---------------------------------------------------------------------------
+
+
+def test_missing_variable_is_attributed_to_the_partial_that_reads_it(app_folder: Path) -> None:
+    coverage_templates(app_folder)
+    write(app_folder, {"parts/footer.html": "[[if False:]][[=footer_note]][[pass]]"})
+    data_file = str(app_folder / ".template_coverage")
+    install_template_check(lambda _: None, coverage_file=data_file)
+
+    run_action(app_folder, {"body": "b"})
+    in_scope = build_report(load_records(data_file), [str(app_folder)]).as_dict(str(app_folder))
+    omitted = build_report(load_records(data_file), [str(app_folder)], omit=["*/parts/*"]).as_dict(str(app_folder))
+
+    assert in_scope["missing_variables"] == {"parts/footer.html": ["footer_note"]}
+    # --omit scopes the missing variables as well as the totals
+    assert omitted["missing_variables"] == {}
+
+
+def test_report_only_touches_its_own_data_files(app_folder: Path) -> None:
+    write(app_folder, {"page.html": "ok"})
+    data_file = str(app_folder / "coverage")
+    json_file = app_folder / "coverage.json"
+    unrelated = app_folder / "coverage.backup"
+    unrelated.write_text("keep me")
+    install_template_check(lambda _: None, coverage_file=data_file)
+    run_action(app_folder, {})
+
+    exit_code = cli_main(["report", "--data-file", data_file, "--root", str(app_folder), "--json", str(json_file)])
+
+    assert exit_code == 0
+    assert json.loads(json_file.read_text())["num_covered"] == 1
+    assert unrelated.read_text() == "keep me"
+    assert load_records(data_file) == []
+
+
+def test_report_rejects_a_root_that_matches_nothing(app_folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write(app_folder, {"page.html": "ok"})
+    data_file = str(app_folder / ".template_coverage")
+    install_template_check(lambda _: None, coverage_file=data_file)
+    run_action(app_folder, {})
+
+    exit_code = cli_main(
+        ["report", "--data-file", data_file, "--root", str(app_folder / "tempaltes"), "--fail-under", "100"]
+    )
+
+    assert exit_code == 1
+    assert "matches no folder" in capsys.readouterr().err

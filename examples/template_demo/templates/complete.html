@@ -1,7 +1,7 @@
 [[extend 'layout.html']]
 [[block content]]
 <h1>[[=greeting]], [[=user_name]]</h1>
-<p>Every variable comes from somewhere: the controller, <code>Inject</code>, a fixture, or the template itself.</p>
+<p>Every variable on this page is provided by the controller, <code>Inject</code>, a fixture, or the template itself.</p>
 [[total = sum(scores)]]
 <p>Total score: [[=total]]</p>
 [[end]]

@@ -1,7 +1,7 @@
 [[extend 'layout.html']]
 [[block content]]
 <h1>Template check demo</h1>
-<p>Each page logs a warning in the terminal running py4web when its template reads a variable the render context lacks.</p>
+<p>Open a page below and watch the py4web terminal for warnings when a template reads a variable missing from the render context.</p>
 <ul>
 [[for slug, description in pages:]]
   <li><a href="[[=URL(slug)]]">[[=slug]]</a>: [[=description]]</li>

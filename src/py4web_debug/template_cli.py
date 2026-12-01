@@ -1,5 +1,5 @@
 """
-The `py4web-templates` command.
+CLI entry point for `py4web-templates`.
 
     py4web-templates analyze apps/myapp/templates [page.html ...]
     py4web-templates report [--root 'apps/*/templates'] [--fail-under 80] [--keep]
@@ -27,7 +27,7 @@ def _places(locations: list[Location]) -> str:
 
 
 def analyze(folder: str, templates: list[str]) -> int:
-    """Print the variables each template reads; returns 1 when a template could not be analysed."""
+    """Print the variables each template reads. Returns 1 if any template fails to analyze."""
     if not templates:
         templates = sorted(os.path.relpath(file, folder) for file in find_templates([folder]))
 
@@ -36,7 +36,7 @@ def analyze(folder: str, templates: list[str]) -> int:
         try:
             analysis = analyze_template(template, folder)
         except Exception as error:
-            # layouts that are only ever extended cannot be compiled on their own, so this is reported, not raised
+            # Layouts that are only meant to be extended can fail to compile standalone, so report and continue.
             print(f"{template}: could not analyse: {error}\n")
             failed += 1
             continue
@@ -57,13 +57,19 @@ def analyze(folder: str, templates: list[str]) -> int:
 
 
 def report(args: argparse.Namespace) -> int:
-    """Print the template coverage report and clear its data; returns 2 when a `--fail-*` threshold is not met."""
+    """Print the template coverage report and clear the saved data. Returns 2 if a `--fail-*` check fails."""
     records = load_records(args.data_file)
     if not records:
         print(f"No template renders recorded in {args.data_file}. Was PY4WEB_TEMPLATE_CHECK set for the app?")
         return 1
 
-    result = build_report(records, args.root, args.omit)
+    try:
+        result = build_report(records, args.root, args.omit)
+    except ValueError as error:
+        # a --root that matches nothing
+        print(error, file=sys.stderr)
+        return 1
+
     print(result.format(args.relative_to))
     if args.json_file:
         with open(args.json_file, "w", encoding="utf-8") as file:
@@ -82,41 +88,63 @@ def report(args: argparse.Namespace) -> int:
         return 0
 
 
-DATA_FILE_HELP = f"Default: ${ENV_DATA_FILE}, or a fixed file in the temp folder."
+DATA_FILE_HELP = (
+    f"Base path for template coverage data (default: ${ENV_DATA_FILE}, or a file in the system temp folder)."
+)
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="py4web-templates", description="Check py4web templates.")
+    parser = argparse.ArgumentParser(
+        prog="py4web-templates", description="Inspect py4web template variables and template coverage."
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    analyze_command = commands.add_parser("analyze", help="List the variables templates read, without rendering.")
-    analyze_command.add_argument("folder", help="The template folder (what `path` is for py4web's Template).")
-    analyze_command.add_argument("templates", nargs="*", help="Templates inside the folder; default: all of them.")
+    analyze_command = commands.add_parser(
+        "analyze", help="List the variables each template reads without running the app."
+    )
+    analyze_command.add_argument("folder", help="Path to the templates folder.")
+    analyze_command.add_argument(
+        "templates", nargs="*", help="Specific templates inside folder to analyze (default: all templates)."
+    )
 
-    report_command = commands.add_parser("report", help="Report templates that were never rendered.")
+    report_command = commands.add_parser(
+        "report", help="Show template coverage and any missing variables from recorded renders."
+    )
     report_command.add_argument("--data-file", default=data_file_from_env(), help=DATA_FILE_HELP)
     report_command.add_argument(
         "--root",
         action="append",
         default=[],
-        help="Template folder (or glob) to measure; repeatable. Default: the folders of the apps that rendered.",
+        help=(
+            "Template folder or glob to scan; can be passed multiple times. "
+            "Defaults to the template folders of apps that rendered."
+        ),
     )
-    report_command.add_argument("--omit", action="append", default=[], help="Path pattern to leave out; repeatable.")
-    report_command.add_argument("--fail-under", type=float, default=0.0, help="Exit 2 when coverage is below this.")
     report_command.add_argument(
-        "--fail-on-missing", action="store_true", help="Exit 2 when a render lacked a template variable."
+        "--omit",
+        action="append",
+        default=[],
+        help="Glob pattern for template paths to exclude; can be passed multiple times.",
+    )
+    report_command.add_argument(
+        "--fail-under", type=float, default=0.0, help="Exit with code 2 if template coverage is below this percentage."
+    )
+    report_command.add_argument(
+        "--fail-on-missing", action="store_true", help="Exit with code 2 if any render had missing variables."
     )
     report_command.add_argument("--json", dest="json_file", help="Also write the report as JSON to this file.")
-    report_command.add_argument("--relative-to", default=".", help="Show paths relative to this folder.")
-    report_command.add_argument("--keep", action="store_true", help="Keep the recorded data instead of clearing it.")
+    report_command.add_argument("--relative-to", default=".", help="Display template paths relative to this folder.")
+    report_command.add_argument(
+        "--keep", action="store_true", help="Keep the template coverage data instead of deleting it after reporting."
+    )
 
-    erase_command = commands.add_parser("erase", help="Remove the coverage data of a previous run.")
+    erase_command = commands.add_parser("erase", help="Delete saved template coverage data.")
     erase_command.add_argument("--data-file", default=data_file_from_env(), help=DATA_FILE_HELP)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run `py4web-templates`; returns the exit code."""
+    """Run the `py4web-templates` CLI and return its exit code."""
     args = _parser().parse_args(argv)
     if args.command == "analyze":
         return analyze(args.folder, args.templates)
