@@ -41,6 +41,9 @@ dependencies = [
 version = "1.4.0"
 
 
+[project.scripts]
+py4web-templates = "py4web_debug.template_cli:main"
+
 [project.urls]
 Documentation = "https://github.com/trialandsuccess/py4web-debug-tools#readme"
 Issues = "https://github.com/trialandsuccess/py4web-debug-tools/issues"

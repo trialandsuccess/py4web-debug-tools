@@ -1,0 +1,6 @@
+[[extend 'layout.html']]
+[[block content]]
+<h1>Fixture order</h1>
+<p><code>AddLateValue</code> is listed before the template, so it adds <code>late_value</code> only after rendering.</p>
+[[if False:]][[=late_value]][[pass]]
+[[end]]

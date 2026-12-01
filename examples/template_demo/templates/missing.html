@@ -1,0 +1,9 @@
+[[extend 'layout.html']]
+[[block content]]
+<h1>Orders</h1>
+[[if orders:]]
+  <ul>[[for order in orders:]]<li>[[=order]]</li>[[pass]]</ul>
+[[else:]]
+  <p>[[=empty_message]]</p>
+[[pass]]
+[[end]]

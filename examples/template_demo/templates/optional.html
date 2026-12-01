@@ -1,0 +1,7 @@
+[[extend 'layout.html']]
+[[block content]]
+<h1>Optional variables</h1>
+[[if 'notice' in locals():]]<p>[[=notice]]</p>[[pass]]
+<p>[[=locals().get('subtitle', 'No subtitle given')]]</p>
+<p>[[=banner.text if globals().get('banner') else 'No banner']]</p>
+[[end]]
