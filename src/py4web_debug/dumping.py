@@ -77,7 +77,8 @@ class DDJsonEncoder(ConfigurableJsonEncoder):
 
         _type = typing.NamedTuple if self.is_probably_namedtuple(o) else type(o)
 
-        rules: dict[type, JSONRule] = {
+        # typing.NamedTuple is not a class, so the keys are typed loosely
+        rules: dict[typing.Any, JSONRule] = {
             # convert set to list
             set: JSONRule(preprocess=lambda o: list(o)),
             # convert namedtuple to dict
@@ -95,7 +96,7 @@ class DDJsonEncoder(ConfigurableJsonEncoder):
             return JSONRule()
 
 
-def dump(data: typing.Iterable[typing.Any], with_headers: bool = True) -> str:
+def dump(data: typing.Any, with_headers: bool = True) -> str:
     """
     Helper to json dump some data with custom converter and headers
     """
@@ -181,6 +182,23 @@ def dd(*data: typing.Any, fancy: bool = True, api: bool = False) -> None:
 T = typing.TypeVar("T")
 
 
+def _is_dbg_call(call: ast.Call) -> bool:
+    """Whether `call` calls `dbg(...)` or `some.module.dbg(...)`."""
+    func = call.func
+    return (isinstance(func, ast.Name) and func.id == "dbg") or (isinstance(func, ast.Attribute) and func.attr == "dbg")
+
+
+def _nested_dbg_argument(call: ast.expr | None) -> str | None:
+    """The source of the argument of a `dbg()` call that is `call` or nested as its first argument."""
+    while isinstance(call, ast.Call):
+        if _is_dbg_call(call):
+            return ast.unparse(call.args[0])
+
+        call = call.args[0] if call.args else None
+
+    return None
+
+
 def _extract_dbg_variable_name(frame: FrameType) -> str:
     # Read the full source of the caller file
     with open(frame.f_code.co_filename, "r", encoding="utf-8") as f:
@@ -201,45 +219,13 @@ def _extract_dbg_variable_name(frame: FrameType) -> str:
     # Find the relevant call in the AST
     var_name = ""
     for node in ast.walk(tree):
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            call = node.value
-            while isinstance(call, ast.Call):  # Handle nested function calls
-                if hasattr(call.func, "id") and call.func.id == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                elif isinstance(call.func, ast.Attribute) and call.func.attr == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                call = call.args[0] if call.args else None
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            call = node.value
-            while isinstance(call, ast.Call):  # Handle assignments with nested calls
-                if hasattr(call.func, "id") and call.func.id == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                elif isinstance(call.func, ast.Attribute) and call.func.attr == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                call = call.args[0] if call.args else None
-        elif isinstance(node, ast.Return) and isinstance(node.value, ast.Call):
-            call = node.value
-            while isinstance(call, ast.Call):  # Handle return dbg(x)
-                if hasattr(call.func, "id") and call.func.id == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                elif isinstance(call.func, ast.Attribute) and call.func.attr == "dbg":
-                    var_name = ast.unparse(call.args[0])
-                    break
-                call = call.args[0] if call.args else None
-        elif isinstance(node, ast.keyword) and isinstance(node.value, ast.Call):
-            # Handle function keyword arguments like some_func(arg=dbg("arg"))
-            call = node.value
-            if hasattr(call.func, "id") and call.func.id == "dbg":
-                var_name = ast.unparse(call.args[0])
-                break
-            elif isinstance(call.func, ast.Attribute) and call.func.attr == "dbg":
-                var_name = ast.unparse(call.args[0])
-                break
+        if isinstance(node, (ast.Expr, ast.Assign, ast.Return)):
+            # dbg(x), y = dbg(x) and return dbg(x), also nested as a first argument: handle(dbg(x))
+            var_name = _nested_dbg_argument(node.value) or var_name
+        elif isinstance(node, ast.keyword) and isinstance(node.value, ast.Call) and _is_dbg_call(node.value):
+            # function keyword arguments like some_func(arg=dbg("arg"))
+            var_name = ast.unparse(node.value.args[0])
+            break
 
     return var_name
 
@@ -298,8 +284,13 @@ def dbg(value: T) -> T:
     """
     value_type = type(value).__name__
 
-    # Get the caller's frame
-    frame = inspect.currentframe().f_back
+    # Get the caller's frame; Python implementations without frame support give None
+    current = inspect.currentframe()
+    frame = current.f_back if current else None
+    if frame is None:
+        print(f"[?] {value_type} = {value}", file=sys.stderr)
+        return value
+
     frame_info = inspect.getframeinfo(frame)
     file_name = frame_info.filename.split("/")[-1]
     line_number = frame_info.lineno
