@@ -8,6 +8,7 @@ import yatl
 from py4web import request
 from py4web.core import Fixture, Template
 from pydal import DAL
+from typing_extensions import override
 from yatl import XML
 
 from ._internals import TypedFixture
@@ -91,7 +92,7 @@ def render_debugbar(*contexts: typing.Any, fancy: bool = True) -> str:
     3. context['output'] from before it is rendered by the template
     """
 
-    debug_data, _, input_data = contexts
+    debug_data = contexts[0]
     return f"{_debugbar(debug_data, fancy=fancy)}</html>"
 
 
@@ -100,9 +101,10 @@ def debugbar_template(_: Fixture, debug_data: dict[str, typing.Any], fancy: bool
     debug_data is reset and filled every request
     """
 
+    # getattr/setattr: `_on_success` is added to py4web's Template class at runtime, so no checker knows about it
     if not hasattr(Template, "_on_success"):
         # DON'T overwrite existing _on_success because that will lead to recursion...
-        Template._on_success = Template.on_success
+        setattr(Template, "_on_success", Template.on_success)
 
     def _on_request(self: Template, context: dict[str, typing.Any]) -> None:
         if not (context and context.get("output")):
@@ -111,7 +113,7 @@ def debugbar_template(_: Fixture, debug_data: dict[str, typing.Any], fancy: bool
 
         pre_render_output = context["output"].copy() if isinstance(context.get("output"), dict) else {}
 
-        Template._on_success(self, context)
+        getattr(Template, "_on_success")(self, context)
 
         # only replace actual templates (= end in /html)
         if (output := context["output"]) and isinstance(output, str):
@@ -125,7 +127,7 @@ def debugbar_template(_: Fixture, debug_data: dict[str, typing.Any], fancy: bool
             _on_request(self, context)
         finally:
             # after output has been rendered, reset to original on_success (so next request will reset):
-            Template.on_success = Template._on_success
+            setattr(Template, "on_success", getattr(Template, "_on_success"))
 
     Template.on_success = on_success
 
@@ -194,7 +196,8 @@ class DebugBar(TypedFixture):
         """
         return [{q: f"{round(t * 1000, 5)}ms"} for q, t in timings if t > threshold_ms / 1000]
 
-    def on_request(self, _: dict[str, typing.Any]) -> None:
+    @override
+    def on_request(self, context: dict[str, typing.Any]) -> None:
         db = self.db
         # these two are scoped to the request
         self.queries.clear()  # DON'T OVERWRITE WITH = [] !!!

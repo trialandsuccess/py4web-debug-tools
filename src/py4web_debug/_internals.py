@@ -4,7 +4,7 @@ from abc import ABC
 from py4web.core import Fixture
 
 
-class TypedFixture(Fixture, ABC):  # type: ignore
+class TypedFixture(Fixture, ABC):
     def on_request(self, context: dict[str, typing.Any]) -> None:
         super().on_request(context)  # called when a request arrives
 

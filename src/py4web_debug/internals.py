@@ -43,15 +43,15 @@ AnyFunc = typing.Callable[..., typing.Any]
 
 def custom_error_page(
     code: int,
-    button_text: str = None,
+    button_text: str | None = None,
     href: str = "#",
-    color: str = None,
-    message: str = None,
+    color: str | None = None,
+    message: str | None = None,
     traceback: str = "",
     err_type: str | typing.Type[Exception] | None = None,
     bare_exception: typing.Optional[Exception | str] = None,
-    renderer: T_Renderer = None,
-    json_renderer: T_Renderer = None,
+    renderer: T_Renderer | None = None,
+    json_renderer: T_Renderer | None = None,
 ) -> str:
     if err_type and not isinstance(err_type, str):
         err_type = err_type.__name__
@@ -61,8 +61,9 @@ def custom_error_page(
 
     if hasattr(Template, "_on_success"):
         # reset here on error, because on_error might not be called!
-        Template.on_success = Template._on_success
-        del Template._on_success
+        # (getattr/setattr/delattr: `_on_success` is added to py4web's class at runtime by the debug bar)
+        setattr(Template, "on_success", getattr(Template, "_on_success"))
+        delattr(Template, "_on_success")
 
     message = http.client.responses[code].upper() if message is None else message
     color = color or {"4": "#F44336", "5": "#607D8B"}.get(str(code)[0], "#2196F3")
@@ -128,14 +129,17 @@ class patch_py4:
     logger: T_Logger | typing.Literal[False] | None = None
 
     def __init__(
-        _, renderer: T_Renderer = None, logger: T_Logger | bool | None = None, json_renderer: T_Renderer = None
+        _,
+        renderer: T_Renderer | None = None,
+        logger: T_Logger | bool | None = None,
+        json_renderer: T_Renderer | None = None,
     ):
         # note: don't use self, use patch_py4 instead
         if logger is True:
             # use default logger:
             logger = None
 
-        def custom_catch_errors(app_name: str, func: AnyFunc) -> typing.Callable[..., str]:
+        def custom_catch_errors(app_name: str, func: AnyFunc) -> typing.Callable[..., str | HTTPResponse]:
             """Catches and logs errors in an action; also sets request.app_name"""
 
             # ^ THIS METHOD IS CALLED FOR EVERY ACTION DEFIFINED WITH @action
@@ -186,10 +190,11 @@ class patch_py4:
 
         # prevent duplicate enabling:
         if action.catch_errors.__qualname__ == "action.catch_errors":
-            action.catch_errors = custom_catch_errors
+            # swapping py4web's method at runtime: setattr, because the checkers pin the attribute to the original
+            setattr(action, "catch_errors", custom_catch_errors)
 
         # allows swapping renderer on the fly with tools.set_renderer():
         patch_py4.renderer = renderer
         patch_py4.json_renderer = json_renderer
-        _logger = getattr(patch_py4, "logger", None) or logger
-        patch_py4.logger = staticmethod(_logger) if callable(_logger) else _logger
+        # a function read from the class (patch_py4.logger) is not bound, so it needs no staticmethod
+        patch_py4.logger = patch_py4.logger or logger
